@@ -177,7 +177,7 @@ public final class TranslationUnit implements AutoCloseable {
             try {
                 // Allocate source filename as native string
                 MemorySegment filenameSeg = sourceFilename != null
-                    ? arena.allocateUtf8String(sourceFilename)
+                    ? Ffm.allocateString(arena, sourceFilename)
                     : MemorySegment.NULL;
 
                 // Allocate command line args as array of pointers to strings
@@ -185,9 +185,9 @@ public final class TranslationUnit implements AutoCloseable {
                 int numArgs = 0;
                 if (commandLineArgs != null && commandLineArgs.length > 0) {
                     numArgs = commandLineArgs.length;
-                    argsSeg = arena.allocateArray(ValueLayout.ADDRESS, numArgs);
+                    argsSeg = Ffm.allocateArray(arena, ValueLayout.ADDRESS, numArgs);
                     for (int i = 0; i < numArgs; i++) {
-                        MemorySegment argStr = arena.allocateUtf8String(commandLineArgs[i]);
+                        MemorySegment argStr = Ffm.allocateString(arena, commandLineArgs[i]);
                         argsSeg.setAtIndex(ValueLayout.ADDRESS, i, argStr);
                     }
                 }
@@ -198,8 +198,8 @@ public final class TranslationUnit implements AutoCloseable {
                 if (unsavedFileName != null && unsavedFileContents != null) {
                     numUnsaved = 1;
                     unsavedSeg = arena.allocate(LibClang.CX_UNSAVED_FILE);
-                    MemorySegment nameStr = arena.allocateUtf8String(unsavedFileName);
-                    MemorySegment contentsStr = arena.allocateUtf8String(unsavedFileContents);
+                    MemorySegment nameStr = Ffm.allocateString(arena, unsavedFileName);
+                    MemorySegment contentsStr = Ffm.allocateString(arena, unsavedFileContents);
                     unsavedSeg.set(ValueLayout.ADDRESS, 0, nameStr);
                     unsavedSeg.set(ValueLayout.ADDRESS, 8, contentsStr);
                     unsavedSeg.set(ValueLayout.JAVA_LONG, 16, (long) unsavedFileContents.length());

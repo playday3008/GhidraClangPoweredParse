@@ -34,14 +34,29 @@ else {
 }
 //----------------------END "DO NOT MODIFY" SECTION-------------------------------
 
-// Panama FFI (java.lang.foreign) is preview in JDK 21, stable in JDK 22+.
-// Use release 21 with --enable-preview when JDK 22+ is not available.
+// The Java level comes from the target Ghidra, not from the JDK running Gradle. Ghidra 12.1.x
+// compiles for 21, where java.lang.foreign is a preview API: the classes must be built by a
+// JDK 21 javac with --enable-preview and only load with --enable-preview. Ghidra 12.2+ compiles
+// for 25, where the API is final but a few methods were renamed. src/ffm21 and src/ffm22 each
+// provide playday3008.gcpp.clang.Ffm, which covers those renames.
+def ghidraAppProps = new Properties()
+new File(new File(ghidraInstallDir).getCanonicalPath(), "Ghidra/application.properties").withReader {
+	ghidraAppProps.load(it)
+}
+def ghidraJavaVersion = ghidraAppProps.getProperty('application.java.compiler').toInteger()
+def ffmPreview = ghidraJavaVersion < 22
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(ghidraJavaVersion)
+	}
+}
+
+sourceSets.main.java.srcDir(ffmPreview ? 'src/ffm21/java' : 'src/ffm22/java')
+
 compileJava {
-	def jdkVersion = JavaVersion.current().majorVersion.toInteger()
-	if (jdkVersion >= 22) {
-		options.release = 22
-	} else {
-		options.release = 21
+	options.release = ghidraJavaVersion
+	if (ffmPreview) {
 		options.compilerArgs += ['--enable-preview']
 	}
 }

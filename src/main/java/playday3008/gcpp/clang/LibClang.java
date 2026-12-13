@@ -476,7 +476,7 @@ public final class LibClang {
             if (cStr.equals(MemorySegment.NULL)) {
                 return "";
             }
-            return cStr.reinterpret(Long.MAX_VALUE).getUtf8String(0);
+            return Ffm.getString(cStr.reinterpret(Long.MAX_VALUE));
         } finally {
             disposeString(cxString);
         }
