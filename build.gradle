@@ -124,6 +124,8 @@ task createDistribution (type: Zip) {
 		exclude 'developer_scripts'
 		exclude '.antProperties.xml'
 		exclude 'eclipse/**'
+		exclude '**/.*'
+		exclude '**/.*/**'
 
 		into PATH_IN_ZIP
 	}
@@ -175,6 +177,8 @@ platforms.each { platform ->
 			exclude 'developer_scripts'
 			exclude '.antProperties.xml'
 			exclude 'eclipse/**'
+			exclude '**/.*'
+			exclude '**/.*/**'
 			// Exclude all other platforms' native libraries
 			platforms.findAll { it != platform }.each { other ->
 				exclude "os/${other}/**"
