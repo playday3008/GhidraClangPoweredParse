@@ -11,6 +11,7 @@ import java.util.Comparator;
 import java.util.List;
 
 import ghidra.framework.Application;
+import ghidra.framework.OperatingSystem;
 import ghidra.framework.Platform;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -79,7 +80,41 @@ public final class LibClang {
     private static final SymbolLookup LOOKUP;
 
     static {
+        disableCrashRecovery();
         LOOKUP = loadLibClang();
+    }
+
+    /**
+     * Sets {@code LIBCLANG_DISABLE_CRASH_RECOVERY} before the first {@code clang_createIndex}.
+     * <p>
+     * Otherwise that call installs LLVM's crash recovery handlers for SIGSEGV, SIGBUS, SIGILL and
+     * friends over the JVM's own. JIT-compiled code relies on SIGSEGV for implicit null checks and
+     * safepoint polls; LLVM's handler restores the previous handlers and re-raises any signal that
+     * arrives outside a libclang call, which the JVM can no longer attribute and treats as fatal.
+     * <p>
+     * Java cannot change its own environment, so this calls libc {@code setenv}. Windows is
+     * skipped: there LLVM uses a vectored exception handler that passes exceptions raised outside
+     * a libclang call on to the next handler, so the JVM's own handling is unaffected.
+     */
+    private static void disableCrashRecovery() {
+        if (OperatingSystem.CURRENT_OPERATING_SYSTEM == OperatingSystem.WINDOWS) {
+            return;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MethodHandle setenv = LINKER.downcallHandle(
+                LINKER.defaultLookup().find("setenv").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            int result = (int) setenv.invokeExact(
+                Ffm.allocateString(arena, "LIBCLANG_DISABLE_CRASH_RECOVERY"),
+                Ffm.allocateString(arena, "1"),
+                1);
+            if (result != 0) {
+                LOGGER.warn("setenv(LIBCLANG_DISABLE_CRASH_RECOVERY) failed: {}", result);
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("Could not disable libclang crash recovery; the JVM may crash while parsing", t);
+        }
     }
 
     private static SymbolLookup loadLibClang() {
