@@ -38,6 +38,8 @@ public class TypePool {
     private int referenceDepth;
     // Parsed types that failed lookups had to wait for
     private final Set<String> waitingFor = new LinkedHashSet<>();
+    // The parsed type whose dependencies are being looked up
+    private String resolvingFor;
 
     private final StandAloneDataTypeManager dtm;
     private final DataTypeParser builtinParser;
@@ -407,9 +409,16 @@ public class TypePool {
 
         String unqualified = POINTER_QUALIFIERS.matcher(spelling).replaceFirst("");
         if (unqualified.endsWith("*")) {
+            Set<String> outerWaits = new LinkedHashSet<>(waitingFor);
+            waitingFor.clear();
             DataType target = getReferencedType(unqualified.substring(0, unqualified.length() - 1));
+            boolean targetPending = !waitingFor.isEmpty();
+            waitingFor.addAll(outerWaits);
             if (target != null)
                 return new PointerDataType(target, this.dtm);
+            // A parsed type that is not built yet: wait for it rather than settling for void *
+            if (targetPending)
+                return null;
             // Unknown target: a generic pointer
             return new PointerDataType(this.dtm);
         }
@@ -459,6 +468,10 @@ public class TypePool {
                 return own;
             if (referenceDepth > 0 && isRecord(parsed))
                 return placeholder(name, parsed.getCategoryPath(), parsed instanceof ParsedUnion);
+            // A typedef that refers to its own name (`typedef struct PX *PX;`, where the tag lost
+            // the name to the typedef) would wait for itself forever: its target is unknown
+            if (name.equals(resolvingFor))
+                return null;
             waitingFor.add(name);
             return null;
         }
@@ -517,6 +530,8 @@ public class TypePool {
      */
     private <T> T withContext(ParsedType type, Supplier<T> action) {
         boolean reference = type instanceof ParsedTypedef;
+        String outer = resolvingFor;
+        resolvingFor = type.getName();
         if (reference)
             referenceDepth++;
         try {
@@ -524,6 +539,7 @@ public class TypePool {
         } finally {
             if (reference)
                 referenceDepth--;
+            resolvingFor = outer;
         }
     }
 
