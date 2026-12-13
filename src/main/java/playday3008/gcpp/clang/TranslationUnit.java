@@ -202,7 +202,8 @@ public final class TranslationUnit implements AutoCloseable {
                     MemorySegment contentsStr = Ffm.allocateString(arena, unsavedFileContents);
                     unsavedSeg.set(ValueLayout.ADDRESS, 0, nameStr);
                     unsavedSeg.set(ValueLayout.ADDRESS, 8, contentsStr);
-                    unsavedSeg.set(ValueLayout.JAVA_LONG, 16, (long) unsavedFileContents.length());
+                    // Length is in bytes of the UTF-8 encoding, not Java chars; minus the NUL
+                    unsavedSeg.set(ValueLayout.JAVA_LONG, 16, contentsStr.byteSize() - 1);
                 }
 
                 // Allocate output pointer for the translation unit
