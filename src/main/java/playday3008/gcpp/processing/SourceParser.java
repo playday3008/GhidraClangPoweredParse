@@ -259,8 +259,8 @@ public class SourceParser {
 
     private void parseStruct(TypePool pool, Cursor structCursor, CategoryPath category) {
         String name = structCursor.spelling();
-        if (name == null || name.isEmpty())
-            return; // Skip anonymous structs (they'll be handled inline as field types)
+        if (name == null || name.isEmpty() || isUnnamedRecordOfDeclarator(structCursor))
+            return; // Unnamed structs are parsed inline with the field that uses them
         if (!structCursor.isDefinition()) {
             pool.addForwardDeclaration(name, category, false);
             return;
@@ -276,36 +276,7 @@ public class SourceParser {
             if (kind == null) return Cursor.ChildVisitResult.CONTINUE;
 
             switch (kind) {
-                case FIELD_DECL -> {
-                    boolean isBitField = cursor.isBitField();
-                    int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                    boolean isAnon = cursor.isAnonymous();
-
-                    // For anonymous struct/union fields, recursively parse the inner type
-                    ParsedType anonType = null;
-                    if (isAnon) {
-                        Type fieldType = cursor.type().unwrap();
-                        TypeKind typeKind = fieldType.kind();
-                        if (typeKind == TypeKind.RECORD) {
-                            Cursor anonDecl = fieldType.declaration();
-                            CursorKind anonKind = anonDecl.kind();
-                            if (anonKind == CursorKind.STRUCT_DECL || anonKind == CursorKind.CLASS_DECL) {
-                                anonType = parseAnonymousStruct(pool, anonDecl, category);
-                            } else if (anonKind == CursorKind.UNION_DECL) {
-                                anonType = parseAnonymousUnion(pool, anonDecl, category);
-                            }
-                        }
-                    }
-
-                    fields.add(new ParsedStructure.FieldInfo(
-                        cursor.spelling(),
-                        cursor.type().spelling(),
-                        isBitField,
-                        bitWidth,
-                        isAnon,
-                        anonType
-                    ));
-                }
+                case FIELD_DECL -> fields.add(parseField(pool, cursor, name, category));
                 case PACKED_ATTR -> packed[0] = true;
 
                 // C++ base classes — embedded as the first fields in the struct
@@ -375,8 +346,8 @@ public class SourceParser {
 
     private void parseUnion(TypePool pool, Cursor unionCursor, CategoryPath category) {
         String name = unionCursor.spelling();
-        if (name == null || name.isEmpty())
-            return; // Skip anonymous unions
+        if (name == null || name.isEmpty() || isUnnamedRecordOfDeclarator(unionCursor))
+            return; // Unnamed unions are parsed inline with the field that uses them
         if (!unionCursor.isDefinition()) {
             pool.addForwardDeclaration(name, category, true);
             return;
@@ -385,35 +356,8 @@ public class SourceParser {
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
 
         unionCursor.visitChildren((cursor, parent) -> {
-            if (cursor.kind() == CursorKind.FIELD_DECL) {
-                boolean isBitField = cursor.isBitField();
-                int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                boolean isAnon = cursor.isAnonymous();
-
-                ParsedType anonType = null;
-                if (isAnon) {
-                    Type fieldType = cursor.type().unwrap();
-                    TypeKind typeKind = fieldType.kind();
-                    if (typeKind == TypeKind.RECORD) {
-                        Cursor anonDecl = fieldType.declaration();
-                        CursorKind anonKind = anonDecl.kind();
-                        if (anonKind == CursorKind.STRUCT_DECL || anonKind == CursorKind.CLASS_DECL) {
-                            anonType = parseAnonymousStruct(pool, anonDecl, category);
-                        } else if (anonKind == CursorKind.UNION_DECL) {
-                            anonType = parseAnonymousUnion(pool, anonDecl, category);
-                        }
-                    }
-                }
-
-                fields.add(new ParsedStructure.FieldInfo(
-                    cursor.spelling(),
-                    cursor.type().spelling(),
-                    isBitField,
-                    bitWidth,
-                    isAnon,
-                    anonType
-                ));
-            }
+            if (cursor.kind() == CursorKind.FIELD_DECL)
+                fields.add(parseField(pool, cursor, name, category));
             return Cursor.ChildVisitResult.CONTINUE;
         });
 
@@ -522,52 +466,52 @@ public class SourceParser {
     // ========================================================================
 
     /**
-     * Parse an anonymous struct declaration into a ParsedStructure without
-     * registering it in the TypePool (it will be embedded inline).
+     * Parses a field of a struct or union. A field declared with an unnamed struct or union
+     * ({@code struct { short a, b; } s;}, also as an array or pointer) refers to a type that clang
+     * can only spell by its source location, so that record is parsed here, named
+     * {@code Owner::field}, and registered under its spelling.
      */
-    private ParsedStructure parseAnonymousStruct(TypePool pool, Cursor structCursor, CategoryPath category) {
+    private ParsedStructure.FieldInfo parseField(TypePool pool, Cursor field, String ownerName, CategoryPath category) {
+        boolean isBitField = field.isBitField();
+        int bitWidth = isBitField ? field.getBitFieldWidth() : 0;
+        String fieldName = field.spelling();
+        Type type = field.type().unwrap();
+        while (type.kind() == TypeKind.CONSTANT_ARRAY || type.kind() == TypeKind.INCOMPLETE_ARRAY
+                || type.kind() == TypeKind.POINTER) {
+            type = (type.kind() == TypeKind.POINTER ? type.pointeeType() : type.arrayElementType()).unwrap();
+        }
+        if (type.kind() == TypeKind.RECORD && fieldName != null && !fieldName.isEmpty()) {
+            Cursor decl = type.declaration();
+            String spelling = type.spelling();
+            if (isUnnamedRecordOfDeclarator(decl) && !pool.hasInlineType(spelling))
+                pool.addInlineType(spelling, parseInlineRecord(pool, decl, ownerName + "::" + fieldName, category));
+        }
+        return new ParsedStructure.FieldInfo(fieldName, field.type().spelling(), isBitField, bitWidth, false, null);
+    }
+
+    /** Parses an unnamed struct or union as a type of the given name. */
+    private ParsedType parseInlineRecord(TypePool pool, Cursor decl, String name, CategoryPath category) {
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
         boolean[] packed = {false};
-
-        structCursor.visitChildren((cursor, parent) -> {
+        decl.visitChildren((cursor, parent) -> {
             CursorKind kind = cursor.kind();
-            if (kind == CursorKind.FIELD_DECL) {
-                boolean isBitField = cursor.isBitField();
-                int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                fields.add(new ParsedStructure.FieldInfo(
-                    cursor.spelling(), cursor.type().spelling(),
-                    isBitField, bitWidth, false, null));
-            } else if (kind == CursorKind.PACKED_ATTR) {
+            if (kind == CursorKind.FIELD_DECL)
+                fields.add(parseField(pool, cursor, name, category));
+            else if (kind == CursorKind.PACKED_ATTR)
                 packed[0] = true;
-            }
             return Cursor.ChildVisitResult.CONTINUE;
         });
-
-        // Use a synthetic name for the anonymous struct
-        String anonName = "anon_struct_" + Integer.toHexString(structCursor.hashCode());
-        return new ParsedStructure(anonName, fields, packed[0], 0, category);
+        if (decl.kind() == CursorKind.UNION_DECL)
+            return new ParsedUnion(name, fields, category);
+        return new ParsedStructure(name, fields, packed[0], 0, category);
     }
 
     /**
-     * Parse an anonymous union declaration into a ParsedUnion without
-     * registering it in the TypePool.
+     * Whether {@code decl} is an unnamed struct or union that a named field (or variable) is
+     * declared with, as opposed to a typedef'd unnamed record or a C11 anonymous member.
      */
-    private ParsedUnion parseAnonymousUnion(TypePool pool, Cursor unionCursor, CategoryPath category) {
-        List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
-
-        unionCursor.visitChildren((cursor, parent) -> {
-            if (cursor.kind() == CursorKind.FIELD_DECL) {
-                boolean isBitField = cursor.isBitField();
-                int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                fields.add(new ParsedStructure.FieldInfo(
-                    cursor.spelling(), cursor.type().spelling(),
-                    isBitField, bitWidth, false, null));
-            }
-            return Cursor.ChildVisitResult.CONTINUE;
-        });
-
-        String anonName = "anon_union_" + Integer.toHexString(unionCursor.hashCode());
-        return new ParsedUnion(anonName, fields, category);
+    private static boolean isUnnamedRecordOfDeclarator(Cursor decl) {
+        return decl.isAnonymous() && !decl.isAnonymousRecordDecl();
     }
 
     // ========================================================================

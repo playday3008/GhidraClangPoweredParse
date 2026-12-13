@@ -22,6 +22,8 @@ public class TypePool {
     // shadow one (struct stat vs stat()).
     private final Map<String, ParsedFunctionType> parsedFunctions = new LinkedHashMap<>();
     private final Map<String, ForwardDeclaration> forwardDeclarations = new LinkedHashMap<>();
+    // Unnamed structs and unions: clang's spelling of the type -> name of the parsed type
+    private final Map<String, String> inlineTypeNames = new HashMap<>();
 
     // Parsed types that have been built, by name
     private final Map<String, DataType> built = new HashMap<>();
@@ -340,6 +342,19 @@ public class TypePool {
     }
 
     /**
+     * Registers an unnamed struct or union, which clang spells by its location
+     * ("struct (unnamed at foo.h:3:5)"), as a parsed type that this spelling resolves to.
+     */
+    public void addInlineType(String spelling, ParsedType type) {
+        this.inlineTypeNames.put(baseName(spelling), type.getName());
+        addParsedType(type);
+    }
+
+    public boolean hasInlineType(String spelling) {
+        return this.inlineTypeNames.containsKey(baseName(spelling));
+    }
+
+    /**
      * Records a struct or union that the headers declare without defining. It does not hide
      * built-in or archive types of the same name; pointers to it get an empty placeholder only
      * when nothing else provides the name.
@@ -352,6 +367,7 @@ public class TypePool {
         this.parsedTypes.clear();
         this.parsedFunctions.clear();
         this.forwardDeclarations.clear();
+        this.inlineTypeNames.clear();
         this.built.clear();
         this.placeholders.clear();
         this.incomplete.clear();
@@ -455,7 +471,8 @@ public class TypePool {
     }
 
     /** Resolves a plain type name, without pointer or array suffixes. */
-    private DataType resolveName(String name) {
+    private DataType resolveName(String spelledName) {
+        String name = inlineTypeNames.getOrDefault(spelledName, spelledName);
         // A name defined by the parsed headers means that definition, not a built-in or archive
         // type of the same name (Ghidra 12.2 has built-in int8_t, uint32_t, ...). Until it is
         // built the dependency is unmet, except that a struct or union can be referenced through
