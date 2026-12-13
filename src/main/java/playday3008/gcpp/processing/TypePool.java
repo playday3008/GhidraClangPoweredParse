@@ -35,8 +35,18 @@ public class TypePool {
     }
 
     public ResolutionResult resolve() {
-        LOGGER.debug("Starting type resolution for {} parsed types", parsedTypes.size());
+        // Every type lookup may copy a type from an open archive into dtm, including the
+        // unfulfilled-dependency report at the end, so the whole resolution needs the transaction.
         int transaction = this.dtm.startTransaction("Process clang types");
+        try {
+            return resolveInTransaction();
+        } finally {
+            this.dtm.endTransaction(transaction, true);
+        }
+    }
+
+    private ResolutionResult resolveInTransaction() {
+        LOGGER.debug("Starting type resolution for {} parsed types", parsedTypes.size());
 
         // Pre-register forward declarations for all structs and unions.
         // This allows pointer-to-struct/union dependencies to resolve before
@@ -100,8 +110,6 @@ public class TypePool {
             if (!hasResolved)
                 break;
         }
-
-        this.dtm.endTransaction(transaction, true);
 
         // Collect what we resolved
         Set<String> unresolvedDependencies = Set.of();
