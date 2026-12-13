@@ -393,6 +393,9 @@ public final class LibClang {
     private static final MethodHandle CLANG_CURSOR_IS_ANONYMOUS_RECORD_DECL = downcall("clang_Cursor_isAnonymousRecordDecl",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, CX_CURSOR));
 
+    private static final MethodHandle CLANG_IS_CURSOR_DEFINITION = downcall("clang_isCursorDefinition",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, CX_CURSOR));
+
     private static final MethodHandle CLANG_IS_DECLARATION = downcall("clang_isDeclaration",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
@@ -729,6 +732,14 @@ public final class LibClang {
             return (int) CLANG_CURSOR_IS_ANONYMOUS_RECORD_DECL.invokeExact(cursor);
         } catch (Throwable t) {
             throw new RuntimeException("clang_Cursor_isAnonymousRecordDecl failed", t);
+        }
+    }
+
+    public static int isCursorDefinition(MemorySegment cursor) {
+        try {
+            return (int) CLANG_IS_CURSOR_DEFINITION.invokeExact(cursor);
+        } catch (Throwable t) {
+            throw new RuntimeException("clang_isCursorDefinition failed", t);
         }
     }
 

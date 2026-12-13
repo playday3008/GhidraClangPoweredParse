@@ -7,6 +7,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.*;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -15,12 +16,38 @@ public class TypePool {
     private static final Logger LOGGER = LogManager.getLogger();
     private final DataTypeManager[] openArchives;
 
-    private final Map<String, ParsedType> parsedTypes = new HashMap<>();
-    private final StandAloneDataTypeManager dtm;
-    private final DataTypeParser typeParser;
+    // All maps are in declaration order, so resolution does not depend on hashing
+    private final Map<String, ParsedType> parsedTypes = new LinkedHashMap<>();
+    // Functions are never referred to by name as a type, so they must not collide with or
+    // shadow one (struct stat vs stat()).
+    private final Map<String, ParsedFunctionType> parsedFunctions = new LinkedHashMap<>();
+    private final Map<String, ForwardDeclaration> forwardDeclarations = new LinkedHashMap<>();
 
-    // Pattern to match trailing array dimensions, e.g. "[10]", "[0]"
-    private static final Pattern ARRAY_SUFFIX = Pattern.compile("^(.+)\\[(\\d+)]$");
+    // Parsed types that have been built, by name
+    private final Map<String, DataType> built = new HashMap<>();
+    // Empty structs and unions standing in for records that are referenced before they are built
+    // (or that cannot be built at all). Building the record fills its placeholder in place.
+    private final Map<String, DataType> placeholders = new HashMap<>();
+    // Placeholders whose record has not been built, so they must not be used by value
+    private final Map<DataType, String> incomplete = new IdentityHashMap<>();
+    // Parsed types given up on; their names no longer hide built-in or archive types
+    private final Set<String> abandoned = new HashSet<>();
+
+    // Lookup state: > 0 while resolving something that is only referenced (a pointer target or a
+    // typedef's target) rather than used by value
+    private int referenceDepth;
+    // Parsed types that failed lookups had to wait for
+    private final Set<String> waitingFor = new LinkedHashSet<>();
+
+    private final StandAloneDataTypeManager dtm;
+    private final DataTypeParser builtinParser;
+
+    // Element type and trailing array dimensions, e.g. "int" and "[2][3]"; "[]" has no size
+    private static final Pattern ARRAY_SUFFIX = Pattern.compile("^(.+?)((?:\\[\\d*])+)$");
+    private static final Pattern ARRAY_DIMENSION = Pattern.compile("\\[(\\d*)]");
+    // Qualifiers clang may spell after a '*'
+    private static final Pattern POINTER_QUALIFIERS =
+        Pattern.compile("(?:\\s*\\b(?:const|volatile|restrict|__restrict|__restrict__|__unaligned))+$");
 
     /**
      * @param openArchives additional DTMs to search for existing types (may be null)
@@ -29,9 +56,11 @@ public class TypePool {
         this.openArchives = openArchives;
 
         this.dtm = new StandAloneDataTypeManager(CategoryPath.ROOT.getName());
-        // Pass null for DataTypeManagerService to avoid interactive per-type chooser dialogs.
-        // Open archives are searched explicitly in getType() instead.
-        this.typeParser = new DataTypeParser(this.dtm, this.dtm, null, DataTypeParser.AllowedDataTypes.FIXED_LENGTH);
+        // Only Ghidra's built-in types are looked up through the parser; everything else is
+        // tracked explicitly, so two types with the same name in dtm cannot make a name
+        // ambiguous. Pass null for DataTypeManagerService to avoid interactive chooser dialogs.
+        this.builtinParser = new DataTypeParser(BuiltInDataTypeManager.getDataTypeManager(), this.dtm, null,
+            DataTypeParser.AllowedDataTypes.FIXED_LENGTH);
     }
 
     public ResolutionResult resolve() {
@@ -48,92 +77,283 @@ public class TypePool {
     private ResolutionResult resolveInTransaction() {
         LOGGER.debug("Starting type resolution for {} parsed types", parsedTypes.size());
 
-        // Pre-register forward declarations for all structs and unions.
-        // This allows pointer-to-struct/union dependencies to resolve before
-        // the actual type is fully defined — critical for self-referential
-        // types (e.g. linked list nodes) and cross-referential struct pointers.
-        int forwardDecls = 0;
-        for (ParsedType pt : this.parsedTypes.values()) {
-            if (pt instanceof ParsedStructure) {
-                this.dtm.addDataType(
-                    new StructureDataType(pt.getCategoryPath(), pt.getName(), 0, dtm),
-                    DataTypeConflictHandler.REPLACE_HANDLER);
-                forwardDecls++;
-            } else if (pt instanceof ParsedUnion) {
-                this.dtm.addDataType(
-                    new UnionDataType(pt.getCategoryPath(), pt.getName(), dtm),
-                    DataTypeConflictHandler.REPLACE_HANDLER);
-                forwardDecls++;
-            } else if (pt instanceof ParsedVtable) {
-                this.dtm.addDataType(
-                    new StructureDataType(pt.getCategoryPath(), pt.getName(), 0, dtm),
-                    DataTypeConflictHandler.REPLACE_HANDLER);
-                forwardDecls++;
-            }
-        }
-        LOGGER.debug("Registered {} forward declarations", forwardDecls);
+        Set<ParsedType> outstandingParsedTypes = new LinkedHashSet<>(this.parsedTypes.values());
+        outstandingParsedTypes.addAll(this.parsedFunctions.values());
+        List<DataType> builtTypes = new ArrayList<>();
+        List<ParsedType> unresolvedTypes = new ArrayList<>();
 
-        Set<ParsedType> outstandingParsedTypes = new HashSet<>(this.parsedTypes.values());
-
-        // Iteratively create data types as their dependencies are fulfilled.
-        // When no more progress can be made, skip unresolvable types rather than
-        // failing entirely — system headers commonly reference types from unparsed
-        // headers, function pointers, etc. that can't be resolved.
+        // Build types as their dependencies become available. When nothing can be built any
+        // more, give up on some of the remaining types (see giveUp) and try again, so that types
+        // which only waited for those can fall back to built-in or archive types.
         int iteration = 0;
         while (!outstandingParsedTypes.isEmpty()) {
             boolean hasResolved = false;
-            int resolvedThisPass = 0;
 
             for (var it = outstandingParsedTypes.iterator(); it.hasNext(); ) {
                 var parsedType = it.next();
-
-                if (this.checkDependenciesFulfilled(parsedType)) {
-                    try {
-                        var dt = parsedType.createDataType(this);
-                        if (dt != null) {
-                            this.dtm.addDataType(dt, DataTypeConflictHandler.REPLACE_HANDLER);
-                        }
-                    } catch (Exception e) {
-                        LOGGER.warn("Failed to create type '{}': {}", parsedType.getName(), e.getMessage());
-                    }
-                    it.remove();
-                    hasResolved = true;
-                    resolvedThisPass++;
+                if (!this.checkDependenciesFulfilled(parsedType))
+                    continue;
+                it.remove();
+                hasResolved = true;
+                DataType dt = build(parsedType);
+                if (dt != null) {
+                    builtTypes.add(dt);
+                } else {
+                    abandon(parsedType);
+                    unresolvedTypes.add(parsedType);
                 }
             }
 
             iteration++;
-            LOGGER.debug("Resolution pass {}: resolved {} types, {} remaining",
-                iteration, resolvedThisPass, outstandingParsedTypes.size());
+            LOGGER.debug("Resolution pass {}: {} types remaining", iteration, outstandingParsedTypes.size());
 
-            // No more progress — remaining types have unresolvable dependencies
-            if (!hasResolved)
-                break;
+            if (!hasResolved) {
+                List<ParsedType> givenUp = giveUp(outstandingParsedTypes);
+                outstandingParsedTypes.removeAll(givenUp);
+                unresolvedTypes.addAll(givenUp);
+            }
         }
 
-        // Collect what we resolved
         Set<String> unresolvedDependencies = Set.of();
-        if (!outstandingParsedTypes.isEmpty()) {
-            unresolvedDependencies = outstandingParsedTypes.stream()
+        if (!unresolvedTypes.isEmpty()) {
+            // Names that were still emitted (say a typedef of a struct that could not be built,
+            // which refers to its empty placeholder) are not reported as missing
+            unresolvedDependencies = unresolvedTypes.stream()
                 .flatMap(parsedType -> this.getUnfulfilledDependencies(parsedType).stream())
-                .collect(Collectors.toSet());
+                .filter(dependency -> !built.containsKey(baseIdentifier(dependency)))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+            // A struct or union that could not be built but stays as an opaque placeholder is
+            // reported by its own name, which matters when it only missed emitted names (cycles)
+            for (ParsedType parsedType : unresolvedTypes) {
+                String name = parsedType.getName();
+                DataType placeholder = placeholders.get(name);
+                if (placeholder != null && incomplete.containsKey(placeholder)
+                        && unresolvedDependencies.stream().noneMatch(d -> baseIdentifier(d).equals(name)))
+                    unresolvedDependencies.add(name);
+            }
             LOGGER.warn("{} types could not be resolved due to unfulfilled dependencies: {}",
-                outstandingParsedTypes.size(),
-                outstandingParsedTypes.stream().map(ParsedType::getName).collect(Collectors.joining(", ")));
+                unresolvedTypes.size(),
+                unresolvedTypes.stream().map(ParsedType::getName).collect(Collectors.joining(", ")));
         }
 
-        List<DataType> allTypes = new ArrayList<>();
-        this.dtm.getAllDataTypes(allTypes);
-        LOGGER.debug("Type resolution complete: {} types resolved in {} passes", allTypes.size(), iteration);
-        return new ResolutionResult(List.copyOf(allTypes), Set.copyOf(unresolvedDependencies));
+        // Only the built types are returned. Whatever they reference (archive types, placeholders)
+        // comes along when they are added to the destination; anything that lookups for types that
+        // were given up on left in dtm does not.
+        LOGGER.debug("Type resolution complete: {} types built in {} passes", builtTypes.size(), iteration);
+        return new ResolutionResult(List.copyOf(builtTypes), Collections.unmodifiableSet(unresolvedDependencies));
+    }
+
+    private DataType build(ParsedType parsedType) {
+        try {
+            DataType dt = withContext(parsedType, () -> parsedType.createDataType(this));
+            if (dt == null)
+                return null;
+            DataType resolved = this.dtm.addDataType(dt, DataTypeConflictHandler.REPLACE_HANDLER);
+            if (!(parsedType instanceof ParsedFunctionType)) {
+                built.put(parsedType.getName(), resolved);
+                // The record replaced its placeholder in place, so the placeholder is complete now
+                DataType placeholder = placeholders.get(parsedType.getName());
+                if (placeholder != null)
+                    incomplete.remove(placeholder);
+            }
+            return resolved;
+        } catch (Exception e) {
+            LOGGER.warn("Failed to create type '{}': {}", parsedType.getName(), e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Gives up on a parsed type: its name falls back to built-in and archive types from now on.
+     * If pointers already refer to its placeholder and such a type exists, the placeholder is
+     * replaced by it everywhere; otherwise the placeholder stays, as an opaque type for pointers.
+     */
+    private void abandon(ParsedType parsedType) {
+        if (parsedType instanceof ParsedFunctionType)
+            return;
+        String name = parsedType.getName();
+        abandoned.add(name);
+        DataType placeholder = placeholders.get(name);
+        if (placeholder == null)
+            return;
+        DataType external = findExternal(name);
+        if (external == null)
+            return;
+        try {
+            DataType replacement = this.dtm.replaceDataType(placeholder, external, false);
+            placeholders.remove(name);
+            incomplete.remove(placeholder);
+            LOGGER.debug("Replaced placeholder for '{}' with {}", name, replacement.getPathName());
+        } catch (DataTypeDependencyException e) {
+            LOGGER.warn("Could not replace placeholder for '{}': {}", name, e.getMessage());
+        }
+    }
+
+    /**
+     * Gives up on types when no outstanding type can be built, and returns them. Those missing a
+     * dependency outright can never be built. If there are none, every remaining type waits for
+     * another one; the ones in a cycle of waits can never be built either. Types that only waited
+     * for a given-up type are checked again right away and given up on too if that leaves them
+     * missing a dependency, rather than one more resolution pass per link of a chain.
+     */
+    private List<ParsedType> giveUp(Set<ParsedType> outstanding) {
+        List<ParsedType> givenUp = new ArrayList<>();
+        Map<ParsedType, Set<String>> waits = new LinkedHashMap<>();
+        for (ParsedType pt : outstanding) {
+            Set<String> waitsFor = waitsOf(pt);
+            if (waitsFor == null)
+                givenUp.add(pt);
+            else
+                waits.put(pt, waitsFor);
+        }
+        if (givenUp.isEmpty()) {
+            givenUp.addAll(typesInCycles(waits));
+            if (givenUp.isEmpty())
+                givenUp.addAll(waits.keySet());
+            waits.keySet().removeAll(givenUp);
+        }
+
+        Map<String, List<ParsedType>> waiters = new HashMap<>();
+        for (var entry : waits.entrySet()) {
+            for (String name : entry.getValue())
+                waiters.computeIfAbsent(name, n -> new ArrayList<>()).add(entry.getKey());
+        }
+        Deque<ParsedType> work = new ArrayDeque<>(givenUp);
+        for (ParsedType pt : givenUp)
+            abandon(pt);
+        while (!work.isEmpty()) {
+            for (ParsedType waiter : waiters.getOrDefault(work.poll().getName(), List.of())) {
+                if (!waits.containsKey(waiter) || waitsOf(waiter) != null)
+                    continue;
+                waits.remove(waiter);
+                givenUp.add(waiter);
+                abandon(waiter);
+                work.add(waiter);
+            }
+        }
+        return givenUp;
+    }
+
+    /**
+     * The parsed types {@code type} still waits for, or null if a dependency is missing outright.
+     * An empty set means it can be built now.
+     */
+    private Set<String> waitsOf(ParsedType type) {
+        return withContext(type, () -> {
+            Set<String> waitsFor = new LinkedHashSet<>();
+            for (var dependency : type.getDependencies()) {
+                waitingFor.clear();
+                if (this.getType(dependency) == null) {
+                    if (waitingFor.isEmpty())
+                        return null;
+                    waitsFor.addAll(waitingFor);
+                }
+            }
+            return waitsFor;
+        });
+    }
+
+    /**
+     * The types that are part of a cycle in the wait graph: Tarjan's strongly connected
+     * components, iteratively, since wait chains can be thousands of types long.
+     */
+    private List<ParsedType> typesInCycles(Map<ParsedType, Set<String>> waits) {
+        Map<ParsedType, List<ParsedType>> edges = new LinkedHashMap<>();
+        for (var entry : waits.entrySet()) {
+            List<ParsedType> targets = new ArrayList<>();
+            for (String name : entry.getValue()) {
+                ParsedType target = parsedTypes.get(name);
+                if (target != null && waits.containsKey(target))
+                    targets.add(target);
+            }
+            edges.put(entry.getKey(), targets);
+        }
+
+        List<ParsedType> result = new ArrayList<>();
+        Map<ParsedType, Integer> index = new HashMap<>();
+        Map<ParsedType, Integer> lowLink = new HashMap<>();
+        Deque<ParsedType> stack = new ArrayDeque<>();
+        Set<ParsedType> onStack = new HashSet<>();
+        // Explicit DFS stack of (vertex, position of the next edge to follow)
+        Deque<Map.Entry<ParsedType, Integer>> dfs = new ArrayDeque<>();
+        for (ParsedType start : edges.keySet()) {
+            if (index.containsKey(start))
+                continue;
+            dfs.push(new AbstractMap.SimpleEntry<>(start, 0));
+            index.put(start, index.size());
+            lowLink.put(start, index.get(start));
+            stack.push(start);
+            onStack.add(start);
+            while (!dfs.isEmpty()) {
+                var frame = dfs.peek();
+                ParsedType v = frame.getKey();
+                List<ParsedType> out = edges.get(v);
+                if (frame.getValue() < out.size()) {
+                    ParsedType w = out.get(frame.getValue());
+                    frame.setValue(frame.getValue() + 1);
+                    if (!index.containsKey(w)) {
+                        index.put(w, index.size());
+                        lowLink.put(w, index.get(w));
+                        stack.push(w);
+                        onStack.add(w);
+                        dfs.push(new AbstractMap.SimpleEntry<>(w, 0));
+                    } else if (onStack.contains(w)) {
+                        lowLink.put(v, Math.min(lowLink.get(v), index.get(w)));
+                    }
+                    continue;
+                }
+                dfs.pop();
+                if (!dfs.isEmpty()) {
+                    ParsedType parent = dfs.peek().getKey();
+                    lowLink.put(parent, Math.min(lowLink.get(parent), lowLink.get(v)));
+                }
+                if (lowLink.get(v).equals(index.get(v))) {
+                    List<ParsedType> component = new ArrayList<>();
+                    ParsedType w;
+                    do {
+                        w = stack.pop();
+                        onStack.remove(w);
+                        component.add(w);
+                    } while (w != v);
+                    if (component.size() > 1 || out.contains(v)) {
+                        Collections.reverse(component);
+                        result.addAll(component);
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     public void addParsedType(ParsedType type) {
+        if (type instanceof ParsedFunctionType function) {
+            this.parsedFunctions.put(type.getName(), function);
+            return;
+        }
+        // `typedef struct foo foo;` names the record a second time. Registering it would replace
+        // the record, and the typedef can only ever resolve to itself.
+        if (type instanceof ParsedTypedef typedef && type.getName().equals(baseName(typedef.getTypeName())))
+            return;
         this.parsedTypes.put(type.getName(), type);
+    }
+
+    /**
+     * Records a struct or union that the headers declare without defining. It does not hide
+     * built-in or archive types of the same name; pointers to it get an empty placeholder only
+     * when nothing else provides the name.
+     */
+    public void addForwardDeclaration(String name, CategoryPath categoryPath, boolean isUnion) {
+        this.forwardDeclarations.put(name, new ForwardDeclaration(categoryPath, isUnion));
     }
 
     public void clearParsedTypes() {
         this.parsedTypes.clear();
+        this.parsedFunctions.clear();
+        this.forwardDeclarations.clear();
+        this.built.clear();
+        this.placeholders.clear();
+        this.incomplete.clear();
+        this.abandoned.clear();
     }
 
     public DataTypeManager getDataTypeManager() {
@@ -148,99 +368,163 @@ public class TypePool {
         this.dtm.close();
     }
 
+    /**
+     * Resolves a type spelling as clang prints it ("const struct _FOO *", "DWORD[4]", ...), or
+     * returns null if it is not available yet or not at all.
+     */
     public DataType getType(String name) {
-        // Try direct resolution first
-        DataType dt = resolveType(name);
-        if (dt != null)
-            return dt;
-
-        // Normalize: strip CV qualifiers and elaborated type specifiers.
         // Clang may spell types as "const struct _FOO *" but we register them as "_FOO".
-        // Ghidra's DataTypeParser doesn't understand const/volatile qualifiers.
-        String normalized = normalizeTypeName(name);
-        if (normalized != null) {
-            dt = resolveType(normalized);
-            if (dt != null)
-                return dt;
+        // Ghidra data types don't model const/volatile.
+        String spelling = baseName(name.trim()).trim();
 
-            // Try pointer/array/function-pointer handling on the normalized name too
-            dt = resolveComposite(normalized);
-            if (dt != null)
+        // Function pointers: no function type is built from the spelling, use a generic pointer
+        if (spelling.contains("(*)") || spelling.contains("(^)"))
+            return new PointerDataType(this.dtm);
+
+        Matcher arrayMatcher = ARRAY_SUFFIX.matcher(spelling);
+        if (arrayMatcher.matches()) {
+            // Array elements are used by value, even inside a pointer or typedef target
+            int savedDepth = referenceDepth;
+            referenceDepth = 0;
+            try {
+                DataType dt = getType(arrayMatcher.group(1));
+                if (dt == null)
+                    return null;
+                // T[2][3] is two arrays of T[3]: nest from the last dimension outwards. T[] (a
+                // flexible array member, or a parameter, which FunctionDefinition turns into a
+                // pointer) becomes a zero-length array.
+                List<Integer> dimensions = new ArrayList<>();
+                Matcher dimension = ARRAY_DIMENSION.matcher(arrayMatcher.group(2));
+                while (dimension.find())
+                    dimensions.add(dimension.group(1).isEmpty() ? 0 : Integer.parseInt(dimension.group(1)));
+                for (int i = dimensions.size() - 1; i >= 0; i--)
+                    dt = new ArrayDataType(dt, dimensions.get(i), dt.getLength(), this.dtm);
                 return dt;
+            } finally {
+                referenceDepth = savedDepth;
+            }
         }
 
-        // Try pointer, array, and function pointer handling on the original name
-        dt = resolveComposite(name);
-        if (dt != null)
-            return dt;
+        String unqualified = POINTER_QUALIFIERS.matcher(spelling).replaceFirst("");
+        if (unqualified.endsWith("*")) {
+            DataType target = getReferencedType(unqualified.substring(0, unqualified.length() - 1));
+            if (target != null)
+                return new PointerDataType(target, this.dtm);
+            // Unknown target: a generic pointer
+            return new PointerDataType(this.dtm);
+        }
 
-        return null;
+        DataType dt = resolveName(spelling);
+        return referenceDepth > 0 || dt == null ? dt : requireComplete(dt);
+    }
+
+    /** Resolves a type that is only referenced, so a struct may still be an empty placeholder. */
+    private DataType getReferencedType(String name) {
+        referenceDepth++;
+        try {
+            return getType(name);
+        } finally {
+            referenceDepth--;
+        }
     }
 
     /**
-     * Handles pointer types (trailing *), array types (trailing [N]),
-     * and function pointers (contains (*) or (^)).
+     * Returns {@code dt} if it can be used by value: not an unbuilt struct or union, not even
+     * behind typedefs. Otherwise records the wait (unless the record was given up on) and
+     * returns null.
      */
-    private DataType resolveComposite(String name) {
-        // Handle pointer types: if name ends with *, strip it, resolve base, wrap in PointerDataType
-        if (name.endsWith("*")) {
-            String baseName = name.substring(0, name.length() - 1).trim();
-            DataType baseType = getType(baseName);
-            if (baseType != null) {
-                return new PointerDataType(baseType, this.dtm);
-            }
-            // Unknown base — return a generic void pointer
-            return new PointerDataType(this.dtm);
-        }
-
-        // Handle array types: if name ends with [N], extract N, strip it, resolve element type
-        Matcher arrayMatcher = ARRAY_SUFFIX.matcher(name.trim());
-        if (arrayMatcher.matches()) {
-            String elementName = arrayMatcher.group(1).trim();
-            int count = Integer.parseInt(arrayMatcher.group(2));
-            DataType elementType = getType(elementName);
-            if (elementType != null) {
-                return new ArrayDataType(elementType, count, elementType.getLength(), this.dtm);
-            }
-        }
-
-        // Handle function pointers: if name contains (*) or (^), look up in parsed types
-        // first, then fall back to generic PointerDataType
-        if (name.contains("(*)") || name.contains("(^)")) {
-            // Check if we have a parsed function type that matches
-            ParsedType parsed = parsedTypes.get(name);
-            if (parsed instanceof ParsedFunctionType) {
-                DataType funcDt = parsed.createDataType(this);
-                if (funcDt != null) {
-                    return new PointerDataType(funcDt, this.dtm);
-                }
-            }
-            return new PointerDataType(this.dtm);
-        }
-
+    private DataType requireComplete(DataType dt) {
+        DataType base = dt;
+        while (base instanceof TypeDef typedef)
+            base = typedef.getDataType();
+        String record = incomplete.get(base);
+        if (record == null)
+            return dt;
+        if (!abandoned.contains(record))
+            waitingFor.add(record);
         return null;
     }
 
-    private DataType resolveType(String name) {
-        // Check our internal StandAloneDataTypeManager (built-in + already resolved types)
+    /** Resolves a plain type name, without pointer or array suffixes. */
+    private DataType resolveName(String name) {
+        // A name defined by the parsed headers means that definition, not a built-in or archive
+        // type of the same name (Ghidra 12.2 has built-in int8_t, uint32_t, ...). Until it is
+        // built the dependency is unmet, except that a struct or union can be referenced through
+        // its placeholder. If the parsed type turns out not to be buildable, resolve() abandons
+        // it and the name falls through to built-in and archive types.
+        ParsedType parsed = parsedTypes.get(name);
+        if (parsed != null && !abandoned.contains(name)) {
+            DataType own = built.get(name);
+            if (own != null)
+                return own;
+            if (referenceDepth > 0 && isRecord(parsed))
+                return placeholder(name, parsed.getCategoryPath(), parsed instanceof ParsedUnion);
+            waitingFor.add(name);
+            return null;
+        }
+
+        DataType external = findExternal(name);
+        if (external != null)
+            return external;
+
+        // A struct or union nothing else provides can still be referenced: an empty placeholder
+        if (referenceDepth > 0) {
+            if (parsed != null && isRecord(parsed))
+                return placeholder(name, parsed.getCategoryPath(), parsed instanceof ParsedUnion);
+            ForwardDeclaration forward = forwardDeclarations.get(name);
+            if (forward != null)
+                return placeholder(name, forward.categoryPath(), forward.isUnion());
+        }
+        return null;
+    }
+
+    /** A built-in type, or a type from the open archives (copied into dtm), with this name. */
+    private DataType findExternal(String name) {
         try {
-            DataType dt = typeParser.parse(name);
+            DataType dt = builtinParser.parse(name);
             if (dt != null)
                 return dt;
         } catch (Exception ignored) {}
 
-        // Then check the open archives the user chose to use
         if (openArchives != null) {
             for (DataTypeManager archive : openArchives) {
                 DataType dt = findTypeByName(archive, name);
-                if (dt != null) {
-                    // Copy it into our DTM so it's available for future resolution
+                if (dt != null)
                     return dtm.addDataType(dt, DataTypeConflictHandler.REPLACE_HANDLER);
-                }
             }
         }
-
         return null;
+    }
+
+    private DataType placeholder(String name, CategoryPath categoryPath, boolean isUnion) {
+        return placeholders.computeIfAbsent(name, n -> {
+            DataType empty = isUnion
+                ? new UnionDataType(categoryPath, n, dtm)
+                : new StructureDataType(categoryPath, n, 0, dtm);
+            DataType resolved = dtm.addDataType(empty, DataTypeConflictHandler.REPLACE_HANDLER);
+            incomplete.put(resolved, n);
+            return resolved;
+        });
+    }
+
+    private static boolean isRecord(ParsedType type) {
+        return type instanceof ParsedStructure || type instanceof ParsedUnion || type instanceof ParsedVtable;
+    }
+
+    /**
+     * Runs a dependency check or build of {@code type} in its lookup context: a typedef only
+     * references its target, so the target may be a struct that is not built yet.
+     */
+    private <T> T withContext(ParsedType type, Supplier<T> action) {
+        boolean reference = type instanceof ParsedTypedef;
+        if (reference)
+            referenceDepth++;
+        try {
+            return action.get();
+        } finally {
+            if (reference)
+                referenceDepth--;
+        }
     }
 
     private static final String[] CV_QUALIFIERS = {"const ", "volatile ", "restrict ", "__unaligned "};
@@ -282,6 +566,24 @@ public class TypePool {
         return changed ? s : null;
     }
 
+    /** The type name a spelling is built on: "const struct foo *[4]" -> "foo". */
+    private static String baseIdentifier(String spelling) {
+        String s = baseName(spelling.trim());
+        int suffix = s.length();
+        for (char c : new char[] { '*', '[', '(' }) {
+            int i = s.indexOf(c);
+            if (i >= 0)
+                suffix = Math.min(suffix, i);
+        }
+        return s.substring(0, suffix).trim();
+    }
+
+    /** {@code name} without leading qualifiers and struct/union/enum/class keyword. */
+    private static String baseName(String name) {
+        String normalized = normalizeTypeName(name);
+        return normalized != null ? normalized : name;
+    }
+
     private DataType findTypeByName(DataTypeManager mgr, String name) {
         // Try direct lookup first (handles fully qualified names)
         List<DataType> results = new ArrayList<>();
@@ -296,16 +598,20 @@ public class TypePool {
     }
 
     private boolean checkDependenciesFulfilled(ParsedType type) {
-        for (var dependency : type.getDependencies()) {
-            if (!this.hasType(dependency))
-                return false;
-        }
-        return true;
+        return withContext(type, () -> {
+            for (var dependency : type.getDependencies()) {
+                if (!this.hasType(dependency))
+                    return false;
+            }
+            return true;
+        });
     }
 
     private List<String> getUnfulfilledDependencies(ParsedType type) {
-        return type.getDependencies().stream().filter(s -> !this.hasType(s)).toList();
+        return withContext(type, () -> type.getDependencies().stream().filter(s -> !this.hasType(s)).toList());
     }
+
+    private record ForwardDeclaration(CategoryPath categoryPath, boolean isUnion) {}
 
     public static class ResolutionResult {
         private final List<DataType> dataTypes;

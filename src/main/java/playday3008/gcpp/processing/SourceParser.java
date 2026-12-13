@@ -261,6 +261,10 @@ public class SourceParser {
         String name = structCursor.spelling();
         if (name == null || name.isEmpty())
             return; // Skip anonymous structs (they'll be handled inline as field types)
+        if (!structCursor.isDefinition()) {
+            pool.addForwardDeclaration(name, category, false);
+            return;
+        }
 
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
         boolean[] packed = {false};
@@ -373,6 +377,10 @@ public class SourceParser {
         String name = unionCursor.spelling();
         if (name == null || name.isEmpty())
             return; // Skip anonymous unions
+        if (!unionCursor.isDefinition()) {
+            pool.addForwardDeclaration(name, category, true);
+            return;
+        }
 
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
 
