@@ -1,0 +1,146 @@
+name: Bug report
+description: Something doesn't parse, crashes, or produces wrong types
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please fill in as much as you can. A small header that reproduces the problem and the real `application.log` excerpt are the two things that help most.
+
+  - type: dropdown
+    id: ghidra-version
+    attributes:
+      label: Ghidra version
+      options:
+        - 12.1.x
+        - 12.2.x
+        - Other (write it below)
+    validations:
+      required: true
+
+  - type: input
+    id: ghidra-version-exact
+    attributes:
+      label: Exact Ghidra version and distribution
+      description: As shown in Help > About Ghidra, plus how you installed Ghidra (official zip, Flatpak, distro package, ...).
+      placeholder: 12.1.4 PUBLIC, official zip
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-source
+    attributes:
+      label: Where the plugin came from
+      options:
+        - Release zip
+        - CI artifact from a pull request or Actions run
+        - Built myself
+    validations:
+      required: true
+
+  - type: input
+    id: plugin-zip
+    attributes:
+      label: Plugin zip name or commit
+      description: The zip file name contains the plugin version and commit, e.g. `GhidraClangPoweredParse-2.0.0-abc1234-Ghidra_12.1.4-win_x86_64.zip`.
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+      placeholder: Windows 11 x64
+    validations:
+      required: true
+
+  - type: input
+    id: jvm
+    attributes:
+      label: Java version and extra JVM options
+      description: Java version Ghidra runs on, and any `VMARGS` you added to `support/launch.properties` (`--enable-preview`, `-Xint`, ...).
+      placeholder: JDK 21.0.10, VMARGS=--enable-preview
+    validations:
+      required: true
+
+  - type: input
+    id: program
+    attributes:
+      label: Program architecture
+      description: Language and compiler of the program you parsed into, or the Program Architecture chosen for Parse to File.
+      placeholder: x86:LE:64:default / windows
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target
+    attributes:
+      label: Parse target
+      options:
+        - Parse to Program
+        - Parse to File
+        - Both
+    validations:
+      required: true
+
+  - type: dropdown
+    id: open-archives
+    attributes:
+      label: Open archives
+      description: What you chose when asked whether to use open archives (only asked when archives are open).
+      options:
+        - Use Open Archives
+        - Don't Use Open Archives
+        - Wasn't asked
+    validations:
+      required: true
+
+  - type: textarea
+    id: profile
+    attributes:
+      label: Parse profile, include paths and options
+      description: The profile name and anything you changed in the source files, include paths and Parse Options boxes.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Header that reproduces it
+      description: The smallest header you can make that shows the problem. If it needs system or SDK headers, say which.
+      render: c
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+      description: E.g. which type is missing or has the wrong size, or the error dialog text.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Clang diagnostics
+      description: The "Clang Diagnostics" text from the result dialog, if any.
+      render: text
+
+  - type: textarea
+    id: log
+    attributes:
+      label: application.log excerpt
+      description: |
+        Copy the lines from the parse run (search for `ClangParseTask`, `SourceParser`, `TypePool`, and any exception with its stack trace). Paste them as they are in the file, not a summary.
+        The log is in Ghidra's settings directory:
+        - Windows: `%APPDATA%\ghidra\ghidra_<version>_PUBLIC\application.log`
+        - Linux: `~/.config/ghidra/ghidra_<version>_PUBLIC/application.log` (Flatpak: `~/.var/app/org.ghidra_sre.Ghidra/config/ghidra/ghidra_<version>_FLATPAK/application.log`)
+        - macOS: `~/Library/ghidra/ghidra_<version>_PUBLIC/application.log`
+
+        If `XDG_CONFIG_HOME` is set, the log is under `$XDG_CONFIG_HOME/ghidra/` instead, on any OS.
+        If Ghidra crashed, also attach the `hs_err_pid*.log` from the directory Ghidra was started in.
+      render: text
+    validations:
+      required: true

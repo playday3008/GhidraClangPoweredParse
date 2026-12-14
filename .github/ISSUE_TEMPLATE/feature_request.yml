@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest something the plugin should parse or do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The headers or code you're working with and what's missing today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example
+      description: A small header showing the construct, and the types you'd expect in Ghidra.
+      render: c
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Workarounds you use now, how other tools handle it, etc.
