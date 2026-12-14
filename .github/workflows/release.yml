@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tag must be v<version> from gradle.properties; v<version>-<suffix> makes a prerelease
+      - name: Check tag against gradle.properties
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version[[:space:]]*[=:][[:space:]]*//p' gradle.properties | tr -d '\r[:space:]')
+          if [ -z "$version" ]; then
+            echo "::error::No version line in gradle.properties"
+            exit 1
+          fi
+          case "$TAG" in
+            "v${version}")   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+            "v${version}"-?*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::Tag ${TAG} does not match version=${version} in gradle.properties"
+              exit 1
+              ;;
+          esac
+
+  build:
+    needs: check-version
+    uses: ./.github/workflows/build-plugin.yml
+    with:
+      platform_zips: true
+
+  release:
+    needs: [check-version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plugin-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          sha256sum -- *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/SHA256SUMS
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.check-version.outputs.prerelease }}
+        run: |
+          tag_sha=$(gh api "repos/${REPO}/commits/${TAG}" --jq .sha)
+          if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag ${TAG} now points at ${tag_sha}, but this run built ${GITHUB_SHA}"
+            exit 1
+          fi
+
+          # A failed earlier attempt can leave a half-uploaded draft for this tag behind
+          gh api --paginate "repos/${REPO}/releases" \
+            | jq -r --arg tag "$TAG" '.[] | select(.draft and .tag_name == $tag) | .id' \
+            | while read -r id; do
+                echo "Deleting leftover draft release ${id}"
+                gh api -X DELETE "repos/${REPO}/releases/${id}"
+              done
+
+          args=(--repo "$REPO" --draft --verify-tag --generate-notes --title "$TAG")
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}" dist/*.zip dist/SHA256SUMS
