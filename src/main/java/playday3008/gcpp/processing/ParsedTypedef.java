@@ -20,6 +20,10 @@ public class ParsedTypedef extends ParsedType {
         return null;
     }
 
+    public String getTypeName() {
+        return typeName;
+    }
+
     @Override
     public List<String> getDependencies() {
         return List.of(typeName);

@@ -252,9 +252,10 @@ public class GCPPPlugin extends ProgramPlugin
                 parseDialog.getComponent(), "Use Open Archives?",
                 "<html>The following archives are currently open: " +
                     "<ul>" + htmlNamesList + "</ul>" +
-                    "<p><b>The new archive will become dependent on these archives<br>" +
-                    "for any datatypes already defined in them </b>(only unique <br>" +
-                    "data types will be added to the new archive).",
+                    "<p><b>Types the headers use but do not define, or cannot fully define,<br>" +
+                    "are taken from these archives</b>, and the result will depend on them.<br>" +
+                    "Where a header defines a type an archive also has, the header's<br>" +
+                    "definition is used if it can be built, the archive's otherwise.",
                 "Use Open Archives", "Don't Use Open Archives", OptionDialog.QUESTION_MESSAGE);
 
             if (result == OptionDialog.CANCEL_OPTION)

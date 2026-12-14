@@ -11,6 +11,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Parses C/C++ source files through libclang and populates a {@link TypePool}
@@ -36,6 +38,13 @@ public class SourceParser {
     private static final Logger LOGGER = LogManager.getLogger();
     private static final String UMBRELLA_FILENAME = "__gcpp_umbrella.hpp";
 
+    /** clang's __stddef_*.h / __stdarg_*.h and glibc's bits/stdint-*.h, and their public header. */
+    private static final Pattern SYSTEM_HELPER_HEADER =
+        Pattern.compile("__(stddef|stdarg)_\\w+\\.h|(stdint)-(?:intn|uintn|least)\\.h");
+
+    /** Whether the declaration being parsed comes from a system header. */
+    private boolean systemDeclaration;
+
     /**
      * Parse source files from disk through clang.
      * Generates a synthetic umbrella header that #includes all source files,
@@ -58,6 +67,13 @@ public class SourceParser {
 
         // Build clang args from architecture + compiler
         List<String> args = new ArrayList<>(ArchitectureMapping.getClangArgs(languageId, compilerSpec));
+
+        // The bundled libclang has no install tree to find its builtin headers in
+        String resourceDir = LibClang.bundledResourceDir();
+        if (resourceDir != null) {
+            args.add("-resource-dir");
+            args.add(resourceDir);
+        }
 
         // Don't stop parsing after 20 errors -- we want as many types as possible
         args.add("-ferror-limit=0");
@@ -151,19 +167,23 @@ public class SourceParser {
      */
     private void visitDeclarations(Cursor cursor, CategoryPath category, TypePool pool) {
         cursor.visitChildren((child, parent) -> {
-            // Skip declarations from system headers
-            if (child.location().isInSystemHeader()) {
-                return Cursor.ChildVisitResult.CONTINUE;
-            }
-
-            // Determine category from the source file's header name
-            CategoryPath childCategory = getCategoryForCursor(child, category);
-
             CursorKind kind = child.kind();
             if (kind == null) {
                 return Cursor.ChildVisitResult.CONTINUE;
             }
 
+            // Types from system headers become fallback types (see register()); their functions
+            // are not imported
+            boolean system = child.location().isInSystemHeader();
+            if (system && kind == CursorKind.FUNCTION_DECL) {
+                return Cursor.ChildVisitResult.CONTINUE;
+            }
+
+            // Determine category from the source file's header name
+            CategoryPath childCategory = getCategoryForCursor(child, category, system);
+
+            // Read by register() while this declaration is parsed
+            systemDeclaration = system;
             switch (kind) {
                 case STRUCT_DECL, CLASS_DECL -> {
                     parseStruct(pool, child, childCategory);
@@ -204,16 +224,34 @@ public class SourceParser {
     }
 
     /**
+     * Adds a parsed type to the pool. Types from system headers are fallback types, used only when
+     * something the parsed headers define needs them, and functions from system headers (C++
+     * methods of system classes included) are dropped.
+     */
+    private void register(TypePool pool, ParsedType type) {
+        if (!systemDeclaration)
+            pool.addParsedType(type);
+        else if (!(type instanceof ParsedFunctionType))
+            pool.addFallbackType(type);
+    }
+
+    /**
      * Determines the CategoryPath for a cursor based on its source file location.
      * Uses the header filename as the category name (matching stock Ghidra parser behavior).
      */
-    private CategoryPath getCategoryForCursor(Cursor cursor, CategoryPath fallback) {
+    private CategoryPath getCategoryForCursor(Cursor cursor, CategoryPath fallback, boolean system) {
         try {
             var loc = cursor.location();
             var fileLoc = loc.getFileLocation();
             String filename = fileLoc.filename();
             if (filename != null && !filename.isEmpty()) {
                 String basename = Path.of(filename).getFileName().toString();
+                if (system) {
+                    // Internal system headers are filed under the public header that includes them
+                    Matcher helper = SYSTEM_HELPER_HEADER.matcher(basename);
+                    if (helper.matches())
+                        basename = (helper.group(1) != null ? helper.group(1) : helper.group(2)) + ".h";
+                }
                 // Skip our synthetic umbrella header
                 if (!UMBRELLA_FILENAME.equals(basename)) {
                     return new CategoryPath(CategoryPath.ROOT, basename);
@@ -246,7 +284,7 @@ public class SourceParser {
             return Cursor.ChildVisitResult.CONTINUE;
         });
 
-        pool.addParsedType(new ParsedEnum(name, (int) size, enumValues, category));
+        register(pool, new ParsedEnum(name, (int) size, enumValues, category));
     }
 
     private void parseTypedef(TypePool pool, Cursor cursor, CategoryPath category) {
@@ -254,13 +292,17 @@ public class SourceParser {
         if (name == null || name.isEmpty())
             return;
 
-        pool.addParsedType(new ParsedTypedef(name, cursor.underlyingTypedefType().spelling(), category));
+        register(pool, new ParsedTypedef(name, cursor.underlyingTypedefType().spelling(), category));
     }
 
     private void parseStruct(TypePool pool, Cursor structCursor, CategoryPath category) {
         String name = structCursor.spelling();
-        if (name == null || name.isEmpty())
-            return; // Skip anonymous structs (they'll be handled inline as field types)
+        if (name == null || name.isEmpty() || isUnnamedRecordOfDeclarator(structCursor))
+            return; // Unnamed structs are parsed inline with the field that uses them
+        if (!structCursor.isDefinition()) {
+            pool.addForwardDeclaration(name, category, false);
+            return;
+        }
 
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
         boolean[] packed = {false};
@@ -272,36 +314,7 @@ public class SourceParser {
             if (kind == null) return Cursor.ChildVisitResult.CONTINUE;
 
             switch (kind) {
-                case FIELD_DECL -> {
-                    boolean isBitField = cursor.isBitField();
-                    int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                    boolean isAnon = cursor.isAnonymous();
-
-                    // For anonymous struct/union fields, recursively parse the inner type
-                    ParsedType anonType = null;
-                    if (isAnon) {
-                        Type fieldType = cursor.type().unwrap();
-                        TypeKind typeKind = fieldType.kind();
-                        if (typeKind == TypeKind.RECORD) {
-                            Cursor anonDecl = fieldType.declaration();
-                            CursorKind anonKind = anonDecl.kind();
-                            if (anonKind == CursorKind.STRUCT_DECL || anonKind == CursorKind.CLASS_DECL) {
-                                anonType = parseAnonymousStruct(pool, anonDecl, category);
-                            } else if (anonKind == CursorKind.UNION_DECL) {
-                                anonType = parseAnonymousUnion(pool, anonDecl, category);
-                            }
-                        }
-                    }
-
-                    fields.add(new ParsedStructure.FieldInfo(
-                        cursor.spelling(),
-                        cursor.type().spelling(),
-                        isBitField,
-                        bitWidth,
-                        isAnon,
-                        anonType
-                    ));
-                }
+                case FIELD_DECL -> fields.add(parseField(pool, cursor, name, category));
                 case PACKED_ATTR -> packed[0] = true;
 
                 // C++ base classes — embedded as the first fields in the struct
@@ -353,7 +366,7 @@ public class SourceParser {
 
         if (!virtualMethods.isEmpty()) {
             String vtableName = name + "_vtable";
-            pool.addParsedType(new ParsedVtable(vtableName, virtualMethods, name, category));
+            register(pool, new ParsedVtable(vtableName, virtualMethods, name, category));
             allFields.add(new ParsedStructure.FieldInfo(
                 "vptr", vtableName + " *", false, 0, false, null));
             LOGGER.debug("Class '{}': created vtable with {} virtual method(s)", name, virtualMethods.size());
@@ -366,50 +379,27 @@ public class SourceParser {
 
         allFields.addAll(fields);
 
-        pool.addParsedType(new ParsedStructure(name, allFields, packed[0], 0, category));
+        register(pool, new ParsedStructure(name, allFields, packed[0], 0, category));
     }
 
     private void parseUnion(TypePool pool, Cursor unionCursor, CategoryPath category) {
         String name = unionCursor.spelling();
-        if (name == null || name.isEmpty())
-            return; // Skip anonymous unions
+        if (name == null || name.isEmpty() || isUnnamedRecordOfDeclarator(unionCursor))
+            return; // Unnamed unions are parsed inline with the field that uses them
+        if (!unionCursor.isDefinition()) {
+            pool.addForwardDeclaration(name, category, true);
+            return;
+        }
 
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
 
         unionCursor.visitChildren((cursor, parent) -> {
-            if (cursor.kind() == CursorKind.FIELD_DECL) {
-                boolean isBitField = cursor.isBitField();
-                int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                boolean isAnon = cursor.isAnonymous();
-
-                ParsedType anonType = null;
-                if (isAnon) {
-                    Type fieldType = cursor.type().unwrap();
-                    TypeKind typeKind = fieldType.kind();
-                    if (typeKind == TypeKind.RECORD) {
-                        Cursor anonDecl = fieldType.declaration();
-                        CursorKind anonKind = anonDecl.kind();
-                        if (anonKind == CursorKind.STRUCT_DECL || anonKind == CursorKind.CLASS_DECL) {
-                            anonType = parseAnonymousStruct(pool, anonDecl, category);
-                        } else if (anonKind == CursorKind.UNION_DECL) {
-                            anonType = parseAnonymousUnion(pool, anonDecl, category);
-                        }
-                    }
-                }
-
-                fields.add(new ParsedStructure.FieldInfo(
-                    cursor.spelling(),
-                    cursor.type().spelling(),
-                    isBitField,
-                    bitWidth,
-                    isAnon,
-                    anonType
-                ));
-            }
+            if (cursor.kind() == CursorKind.FIELD_DECL)
+                fields.add(parseField(pool, cursor, name, category));
             return Cursor.ChildVisitResult.CONTINUE;
         });
 
-        pool.addParsedType(new ParsedUnion(name, fields, category));
+        register(pool, new ParsedUnion(name, fields, category));
     }
 
     private void parseFunction(TypePool pool, Cursor funcCursor, CategoryPath category) {
@@ -438,7 +428,7 @@ public class SourceParser {
         CallingConvention cc = funcType.callingConvention();
         String ccName = (cc != null) ? cc.getGhidraName() : null;
 
-        pool.addParsedType(new ParsedFunctionType(name, returnTypeName, params,
+        register(pool, new ParsedFunctionType(name, returnTypeName, params,
             isVariadic, ccName, category));
     }
 
@@ -505,7 +495,7 @@ public class SourceParser {
         String ccName = (cc != null) ? cc.getGhidraName() : null;
 
         String fullName = className + "::" + methodName;
-        pool.addParsedType(new ParsedFunctionType(fullName, returnTypeName, params,
+        register(pool, new ParsedFunctionType(fullName, returnTypeName, params,
             isVariadic, ccName, category));
     }
 
@@ -514,52 +504,54 @@ public class SourceParser {
     // ========================================================================
 
     /**
-     * Parse an anonymous struct declaration into a ParsedStructure without
-     * registering it in the TypePool (it will be embedded inline).
+     * Parses a field of a struct or union. A field declared with an unnamed struct or union
+     * ({@code struct { short a, b; } s;}, also as an array or pointer) refers to a type that clang
+     * can only spell by its source location, so that record is parsed here, named
+     * {@code Owner::field}, and registered under its spelling.
      */
-    private ParsedStructure parseAnonymousStruct(TypePool pool, Cursor structCursor, CategoryPath category) {
+    private ParsedStructure.FieldInfo parseField(TypePool pool, Cursor field, String ownerName, CategoryPath category) {
+        boolean isBitField = field.isBitField();
+        int bitWidth = isBitField ? field.getBitFieldWidth() : 0;
+        String fieldName = field.spelling();
+        Type type = field.type().unwrap();
+        while (type.kind() == TypeKind.CONSTANT_ARRAY || type.kind() == TypeKind.INCOMPLETE_ARRAY
+                || type.kind() == TypeKind.POINTER) {
+            type = (type.kind() == TypeKind.POINTER ? type.pointeeType() : type.arrayElementType()).unwrap();
+        }
+        if (type.kind() == TypeKind.RECORD && fieldName != null && !fieldName.isEmpty()) {
+            Cursor decl = type.declaration();
+            String spelling = type.spelling();
+            if (isUnnamedRecordOfDeclarator(decl) && !pool.hasInlineType(spelling)) {
+                ParsedType inline = parseInlineRecord(pool, decl, ownerName + "::" + fieldName, category);
+                pool.addInlineType(spelling, inline, systemDeclaration);
+            }
+        }
+        return new ParsedStructure.FieldInfo(fieldName, field.type().spelling(), isBitField, bitWidth, false, null);
+    }
+
+    /** Parses an unnamed struct or union as a type of the given name. */
+    private ParsedType parseInlineRecord(TypePool pool, Cursor decl, String name, CategoryPath category) {
         List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
         boolean[] packed = {false};
-
-        structCursor.visitChildren((cursor, parent) -> {
+        decl.visitChildren((cursor, parent) -> {
             CursorKind kind = cursor.kind();
-            if (kind == CursorKind.FIELD_DECL) {
-                boolean isBitField = cursor.isBitField();
-                int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                fields.add(new ParsedStructure.FieldInfo(
-                    cursor.spelling(), cursor.type().spelling(),
-                    isBitField, bitWidth, false, null));
-            } else if (kind == CursorKind.PACKED_ATTR) {
+            if (kind == CursorKind.FIELD_DECL)
+                fields.add(parseField(pool, cursor, name, category));
+            else if (kind == CursorKind.PACKED_ATTR)
                 packed[0] = true;
-            }
             return Cursor.ChildVisitResult.CONTINUE;
         });
-
-        // Use a synthetic name for the anonymous struct
-        String anonName = "anon_struct_" + Integer.toHexString(structCursor.hashCode());
-        return new ParsedStructure(anonName, fields, packed[0], 0, category);
+        if (decl.kind() == CursorKind.UNION_DECL)
+            return new ParsedUnion(name, fields, category);
+        return new ParsedStructure(name, fields, packed[0], 0, category);
     }
 
     /**
-     * Parse an anonymous union declaration into a ParsedUnion without
-     * registering it in the TypePool.
+     * Whether {@code decl} is an unnamed struct or union that a named field (or variable) is
+     * declared with, as opposed to a typedef'd unnamed record or a C11 anonymous member.
      */
-    private ParsedUnion parseAnonymousUnion(TypePool pool, Cursor unionCursor, CategoryPath category) {
-        List<ParsedStructure.FieldInfo> fields = new ArrayList<>();
-
-        unionCursor.visitChildren((cursor, parent) -> {
-            if (cursor.kind() == CursorKind.FIELD_DECL) {
-                boolean isBitField = cursor.isBitField();
-                int bitWidth = isBitField ? cursor.getBitFieldWidth() : 0;
-                fields.add(new ParsedStructure.FieldInfo(
-                    cursor.spelling(), cursor.type().spelling(),
-                    isBitField, bitWidth, false, null));
-            }
-            return Cursor.ChildVisitResult.CONTINUE;
-        });
-
-        String anonName = "anon_union_" + Integer.toHexString(unionCursor.hashCode());
-        return new ParsedUnion(anonName, fields, category);
+    private static boolean isUnnamedRecordOfDeclarator(Cursor decl) {
+        return decl.isAnonymous() && !decl.isAnonymousRecordDecl();
     }
 
     // ========================================================================

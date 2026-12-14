@@ -180,6 +180,14 @@ public final class Cursor {
     }
 
     /**
+     * Returns whether this cursor is the definition of the entity it declares, as opposed to a
+     * forward declaration or redeclaration.
+     */
+    public boolean isDefinition() {
+        return LibClang.isCursorDefinition(segment) != 0;
+    }
+
+    /**
      * Returns whether this C++ method is declared virtual.
      */
     public boolean isVirtualMethod() {

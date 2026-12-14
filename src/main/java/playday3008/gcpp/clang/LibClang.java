@@ -1,6 +1,7 @@
 package playday3008.gcpp.clang;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.DirectoryStream;
@@ -11,6 +12,7 @@ import java.util.Comparator;
 import java.util.List;
 
 import ghidra.framework.Application;
+import ghidra.framework.OperatingSystem;
 import ghidra.framework.Platform;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -78,18 +80,86 @@ public final class LibClang {
     private static final Linker LINKER = Linker.nativeLinker();
     private static final SymbolLookup LOOKUP;
 
+    /** Whether libclang was loaded from this extension rather than from the system. */
+    private static boolean bundled;
+
     static {
+        disableCrashRecovery();
         LOOKUP = loadLibClang();
+    }
+
+    /**
+     * Returns the clang resource directory shipped next to the bundled libclang, which holds the
+     * compiler's own headers such as {@code stddef.h} and {@code stdarg.h}. A system libclang
+     * finds its resource directory relative to itself, so this returns null in that case, and
+     * also when the extension does not contain the headers.
+     */
+    public static String bundledResourceDir() {
+        if (!bundled) {
+            return null;
+        }
+        try {
+            File resourceDir = Application.getModuleDataSubDirectory(moduleName(), "clang").getFile(false);
+            if (new File(resourceDir, "include" + File.separator + "stddef.h").isFile()) {
+                return resourceDir.getAbsolutePath();
+            }
+            LOGGER.warn("Bundled clang resource headers not found in {}", resourceDir);
+        } catch (IOException e) {
+            LOGGER.warn("Bundled clang resource headers not found: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    /**
+     * The Ghidra module (this extension) containing these classes. Lookups are scoped to it so
+     * that a libclang or resource directory shipped by another extension is never picked up.
+     */
+    private static String moduleName() {
+        return Application.getModuleContainingClass(LibClang.class).getName();
+    }
+
+    /**
+     * Sets {@code LIBCLANG_DISABLE_CRASH_RECOVERY} before the first {@code clang_createIndex}.
+     * <p>
+     * Otherwise that call installs LLVM's crash recovery handlers for SIGSEGV, SIGBUS, SIGILL and
+     * friends over the JVM's own. JIT-compiled code relies on SIGSEGV for implicit null checks and
+     * safepoint polls; LLVM's handler restores the previous handlers and re-raises any signal that
+     * arrives outside a libclang call, which the JVM can no longer attribute and treats as fatal.
+     * <p>
+     * Java cannot change its own environment, so this calls libc {@code setenv}. Windows is
+     * skipped: there LLVM uses a vectored exception handler that passes exceptions raised outside
+     * a libclang call on to the next handler, so the JVM's own handling is unaffected.
+     */
+    private static void disableCrashRecovery() {
+        if (OperatingSystem.CURRENT_OPERATING_SYSTEM == OperatingSystem.WINDOWS) {
+            return;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MethodHandle setenv = LINKER.downcallHandle(
+                LINKER.defaultLookup().find("setenv").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            int result = (int) setenv.invokeExact(
+                Ffm.allocateString(arena, "LIBCLANG_DISABLE_CRASH_RECOVERY"),
+                Ffm.allocateString(arena, "1"),
+                1);
+            if (result != 0) {
+                LOGGER.warn("setenv(LIBCLANG_DISABLE_CRASH_RECOVERY) failed: {}", result);
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("Could not disable libclang crash recovery; the JVM may crash while parsing", t);
+        }
     }
 
     private static SymbolLookup loadLibClang() {
         // Try bundled library first (in extension's os/<platform>/ directory)
         try {
-            File osFile = Application.getOSFile(
+            File osFile = Application.getOSFile(moduleName(),
                 "libclang" + Platform.CURRENT_PLATFORM.getLibraryExtension());
             LOGGER.debug("Trying bundled libclang: {}", osFile.getAbsolutePath());
             SymbolLookup lookup = SymbolLookup.libraryLookup(osFile.toPath(), Arena.global());
             LOGGER.info("Loaded bundled libclang from {}", osFile.getAbsolutePath());
+            bundled = true;
             return lookup;
         } catch (Exception e) {
             LOGGER.debug("Bundled libclang not available: {}", e.getMessage());
@@ -358,6 +428,9 @@ public final class LibClang {
     private static final MethodHandle CLANG_CURSOR_IS_ANONYMOUS_RECORD_DECL = downcall("clang_Cursor_isAnonymousRecordDecl",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, CX_CURSOR));
 
+    private static final MethodHandle CLANG_IS_CURSOR_DEFINITION = downcall("clang_isCursorDefinition",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, CX_CURSOR));
+
     private static final MethodHandle CLANG_IS_DECLARATION = downcall("clang_isDeclaration",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
@@ -476,7 +549,7 @@ public final class LibClang {
             if (cStr.equals(MemorySegment.NULL)) {
                 return "";
             }
-            return cStr.reinterpret(Long.MAX_VALUE).getUtf8String(0);
+            return Ffm.getString(cStr.reinterpret(Long.MAX_VALUE));
         } finally {
             disposeString(cxString);
         }
@@ -694,6 +767,14 @@ public final class LibClang {
             return (int) CLANG_CURSOR_IS_ANONYMOUS_RECORD_DECL.invokeExact(cursor);
         } catch (Throwable t) {
             throw new RuntimeException("clang_Cursor_isAnonymousRecordDecl failed", t);
+        }
+    }
+
+    public static int isCursorDefinition(MemorySegment cursor) {
+        try {
+            return (int) CLANG_IS_CURSOR_DEFINITION.invokeExact(cursor);
+        } catch (Throwable t) {
+            throw new RuntimeException("clang_isCursorDefinition failed", t);
         }
     }
 
