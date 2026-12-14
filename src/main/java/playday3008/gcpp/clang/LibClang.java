@@ -1,6 +1,7 @@
 package playday3008.gcpp.clang;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.DirectoryStream;
@@ -79,9 +80,42 @@ public final class LibClang {
     private static final Linker LINKER = Linker.nativeLinker();
     private static final SymbolLookup LOOKUP;
 
+    /** Whether libclang was loaded from this extension rather than from the system. */
+    private static boolean bundled;
+
     static {
         disableCrashRecovery();
         LOOKUP = loadLibClang();
+    }
+
+    /**
+     * Returns the clang resource directory shipped next to the bundled libclang, which holds the
+     * compiler's own headers such as {@code stddef.h} and {@code stdarg.h}. A system libclang
+     * finds its resource directory relative to itself, so this returns null in that case, and
+     * also when the extension does not contain the headers.
+     */
+    public static String bundledResourceDir() {
+        if (!bundled) {
+            return null;
+        }
+        try {
+            File resourceDir = Application.getModuleDataSubDirectory(moduleName(), "clang").getFile(false);
+            if (new File(resourceDir, "include" + File.separator + "stddef.h").isFile()) {
+                return resourceDir.getAbsolutePath();
+            }
+            LOGGER.warn("Bundled clang resource headers not found in {}", resourceDir);
+        } catch (IOException e) {
+            LOGGER.warn("Bundled clang resource headers not found: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    /**
+     * The Ghidra module (this extension) containing these classes. Lookups are scoped to it so
+     * that a libclang or resource directory shipped by another extension is never picked up.
+     */
+    private static String moduleName() {
+        return Application.getModuleContainingClass(LibClang.class).getName();
     }
 
     /**
@@ -120,11 +154,12 @@ public final class LibClang {
     private static SymbolLookup loadLibClang() {
         // Try bundled library first (in extension's os/<platform>/ directory)
         try {
-            File osFile = Application.getOSFile(
+            File osFile = Application.getOSFile(moduleName(),
                 "libclang" + Platform.CURRENT_PLATFORM.getLibraryExtension());
             LOGGER.debug("Trying bundled libclang: {}", osFile.getAbsolutePath());
             SymbolLookup lookup = SymbolLookup.libraryLookup(osFile.toPath(), Arena.global());
             LOGGER.info("Loaded bundled libclang from {}", osFile.getAbsolutePath());
+            bundled = true;
             return lookup;
         } catch (Exception e) {
             LOGGER.debug("Bundled libclang not available: {}", e.getMessage());

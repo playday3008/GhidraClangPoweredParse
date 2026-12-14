@@ -39,7 +39,7 @@ jobs:
           pattern: libclang-*
           path: libclang-artifacts
 
-      - name: Replace bundled libclang binaries
+      - name: Replace bundled libclang binaries and headers
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
@@ -52,6 +52,13 @@ jobs:
               echo "::warning::No libclang artifact for ${platform}"
             fi
           done
+          if [ -d libclang-artifacts/libclang-resource-headers/include ]; then
+            rm -rf data/clang/include
+            mkdir -p data/clang
+            cp -R libclang-artifacts/libclang-resource-headers/include data/clang/include
+          else
+            echo "::warning::No clang resource headers artifact"
+          fi
           rm -rf libclang-artifacts
 
       - name: Determine Ghidra version

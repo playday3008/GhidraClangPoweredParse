@@ -59,6 +59,13 @@ public class SourceParser {
         // Build clang args from architecture + compiler
         List<String> args = new ArrayList<>(ArchitectureMapping.getClangArgs(languageId, compilerSpec));
 
+        // The bundled libclang has no install tree to find its builtin headers in
+        String resourceDir = LibClang.bundledResourceDir();
+        if (resourceDir != null) {
+            args.add("-resource-dir");
+            args.add(resourceDir);
+        }
+
         // Don't stop parsing after 20 errors -- we want as many types as possible
         args.add("-ferror-limit=0");
         // Suppress noisy warnings that don't affect type extraction

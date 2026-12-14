@@ -29,6 +29,8 @@ jobs:
             lib_name: libclang.so
             lib_dir: build/lib
             strip_cmd: strip --strip-unneeded
+            # The resource headers are the same for every host; this job publishes them
+            headers: true
             cmake_extra: >-
               -DLLVM_ENABLE_PIC=ON
           - os: ubuntu-24.04-arm
@@ -73,8 +75,10 @@ jobs:
         id: cache-libclang
         uses: actions/cache@v5
         with:
-          path: ${{ matrix.lib_dir }}/libclang*
-          key: libclang-${{ matrix.platform }}-${{ env.LLVM_VERSION }}
+          path: |
+            ${{ matrix.lib_dir }}/libclang*
+            ${{ matrix.headers && 'build/lib/clang' || '' }}
+          key: libclang-${{ matrix.headers && 'headers-' || '' }}${{ matrix.platform }}-${{ env.LLVM_VERSION }}
 
       - name: Clone LLVM source
         if: steps.cache-libclang.outputs.cache-hit != 'true'
@@ -156,4 +160,20 @@ jobs:
         with:
           name: libclang-${{ matrix.platform }}
           path: ${{ matrix.lib_dir }}/${{ matrix.lib_name }}
+          if-no-files-found: error
+
+      - name: Collect clang resource headers
+        if: matrix.headers
+        shell: bash
+        run: |
+          mkdir -p resource
+          cp -R build/lib/clang/*/include resource/include
+          test -f resource/include/stddef.h
+
+      - name: Upload clang resource headers
+        if: matrix.headers
+        uses: actions/upload-artifact@v7
+        with:
+          name: libclang-resource-headers
+          path: resource
           if-no-files-found: error
