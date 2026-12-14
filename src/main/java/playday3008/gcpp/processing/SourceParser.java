@@ -11,6 +11,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Parses C/C++ source files through libclang and populates a {@link TypePool}
@@ -35,6 +37,13 @@ public class SourceParser {
 
     private static final Logger LOGGER = LogManager.getLogger();
     private static final String UMBRELLA_FILENAME = "__gcpp_umbrella.hpp";
+
+    /** clang's __stddef_*.h / __stdarg_*.h and glibc's bits/stdint-*.h, and their public header. */
+    private static final Pattern SYSTEM_HELPER_HEADER =
+        Pattern.compile("__(stddef|stdarg)_\\w+\\.h|(stdint)-(?:intn|uintn|least)\\.h");
+
+    /** Whether the declaration being parsed comes from a system header. */
+    private boolean systemDeclaration;
 
     /**
      * Parse source files from disk through clang.
@@ -158,19 +167,23 @@ public class SourceParser {
      */
     private void visitDeclarations(Cursor cursor, CategoryPath category, TypePool pool) {
         cursor.visitChildren((child, parent) -> {
-            // Skip declarations from system headers
-            if (child.location().isInSystemHeader()) {
-                return Cursor.ChildVisitResult.CONTINUE;
-            }
-
-            // Determine category from the source file's header name
-            CategoryPath childCategory = getCategoryForCursor(child, category);
-
             CursorKind kind = child.kind();
             if (kind == null) {
                 return Cursor.ChildVisitResult.CONTINUE;
             }
 
+            // Types from system headers become fallback types (see register()); their functions
+            // are not imported
+            boolean system = child.location().isInSystemHeader();
+            if (system && kind == CursorKind.FUNCTION_DECL) {
+                return Cursor.ChildVisitResult.CONTINUE;
+            }
+
+            // Determine category from the source file's header name
+            CategoryPath childCategory = getCategoryForCursor(child, category, system);
+
+            // Read by register() while this declaration is parsed
+            systemDeclaration = system;
             switch (kind) {
                 case STRUCT_DECL, CLASS_DECL -> {
                     parseStruct(pool, child, childCategory);
@@ -211,16 +224,34 @@ public class SourceParser {
     }
 
     /**
+     * Adds a parsed type to the pool. Types from system headers are fallback types, used only when
+     * something the parsed headers define needs them, and functions from system headers (C++
+     * methods of system classes included) are dropped.
+     */
+    private void register(TypePool pool, ParsedType type) {
+        if (!systemDeclaration)
+            pool.addParsedType(type);
+        else if (!(type instanceof ParsedFunctionType))
+            pool.addFallbackType(type);
+    }
+
+    /**
      * Determines the CategoryPath for a cursor based on its source file location.
      * Uses the header filename as the category name (matching stock Ghidra parser behavior).
      */
-    private CategoryPath getCategoryForCursor(Cursor cursor, CategoryPath fallback) {
+    private CategoryPath getCategoryForCursor(Cursor cursor, CategoryPath fallback, boolean system) {
         try {
             var loc = cursor.location();
             var fileLoc = loc.getFileLocation();
             String filename = fileLoc.filename();
             if (filename != null && !filename.isEmpty()) {
                 String basename = Path.of(filename).getFileName().toString();
+                if (system) {
+                    // Internal system headers are filed under the public header that includes them
+                    Matcher helper = SYSTEM_HELPER_HEADER.matcher(basename);
+                    if (helper.matches())
+                        basename = (helper.group(1) != null ? helper.group(1) : helper.group(2)) + ".h";
+                }
                 // Skip our synthetic umbrella header
                 if (!UMBRELLA_FILENAME.equals(basename)) {
                     return new CategoryPath(CategoryPath.ROOT, basename);
@@ -253,7 +284,7 @@ public class SourceParser {
             return Cursor.ChildVisitResult.CONTINUE;
         });
 
-        pool.addParsedType(new ParsedEnum(name, (int) size, enumValues, category));
+        register(pool, new ParsedEnum(name, (int) size, enumValues, category));
     }
 
     private void parseTypedef(TypePool pool, Cursor cursor, CategoryPath category) {
@@ -261,7 +292,7 @@ public class SourceParser {
         if (name == null || name.isEmpty())
             return;
 
-        pool.addParsedType(new ParsedTypedef(name, cursor.underlyingTypedefType().spelling(), category));
+        register(pool, new ParsedTypedef(name, cursor.underlyingTypedefType().spelling(), category));
     }
 
     private void parseStruct(TypePool pool, Cursor structCursor, CategoryPath category) {
@@ -335,7 +366,7 @@ public class SourceParser {
 
         if (!virtualMethods.isEmpty()) {
             String vtableName = name + "_vtable";
-            pool.addParsedType(new ParsedVtable(vtableName, virtualMethods, name, category));
+            register(pool, new ParsedVtable(vtableName, virtualMethods, name, category));
             allFields.add(new ParsedStructure.FieldInfo(
                 "vptr", vtableName + " *", false, 0, false, null));
             LOGGER.debug("Class '{}': created vtable with {} virtual method(s)", name, virtualMethods.size());
@@ -348,7 +379,7 @@ public class SourceParser {
 
         allFields.addAll(fields);
 
-        pool.addParsedType(new ParsedStructure(name, allFields, packed[0], 0, category));
+        register(pool, new ParsedStructure(name, allFields, packed[0], 0, category));
     }
 
     private void parseUnion(TypePool pool, Cursor unionCursor, CategoryPath category) {
@@ -368,7 +399,7 @@ public class SourceParser {
             return Cursor.ChildVisitResult.CONTINUE;
         });
 
-        pool.addParsedType(new ParsedUnion(name, fields, category));
+        register(pool, new ParsedUnion(name, fields, category));
     }
 
     private void parseFunction(TypePool pool, Cursor funcCursor, CategoryPath category) {
@@ -397,7 +428,7 @@ public class SourceParser {
         CallingConvention cc = funcType.callingConvention();
         String ccName = (cc != null) ? cc.getGhidraName() : null;
 
-        pool.addParsedType(new ParsedFunctionType(name, returnTypeName, params,
+        register(pool, new ParsedFunctionType(name, returnTypeName, params,
             isVariadic, ccName, category));
     }
 
@@ -464,7 +495,7 @@ public class SourceParser {
         String ccName = (cc != null) ? cc.getGhidraName() : null;
 
         String fullName = className + "::" + methodName;
-        pool.addParsedType(new ParsedFunctionType(fullName, returnTypeName, params,
+        register(pool, new ParsedFunctionType(fullName, returnTypeName, params,
             isVariadic, ccName, category));
     }
 
@@ -490,8 +521,10 @@ public class SourceParser {
         if (type.kind() == TypeKind.RECORD && fieldName != null && !fieldName.isEmpty()) {
             Cursor decl = type.declaration();
             String spelling = type.spelling();
-            if (isUnnamedRecordOfDeclarator(decl) && !pool.hasInlineType(spelling))
-                pool.addInlineType(spelling, parseInlineRecord(pool, decl, ownerName + "::" + fieldName, category));
+            if (isUnnamedRecordOfDeclarator(decl) && !pool.hasInlineType(spelling)) {
+                ParsedType inline = parseInlineRecord(pool, decl, ownerName + "::" + fieldName, category);
+                pool.addInlineType(spelling, inline, systemDeclaration);
+            }
         }
         return new ParsedStructure.FieldInfo(fieldName, field.type().spelling(), isBitField, bitWidth, false, null);
     }

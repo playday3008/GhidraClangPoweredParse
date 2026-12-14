@@ -24,6 +24,13 @@ public class TypePool {
     private final Map<String, ForwardDeclaration> forwardDeclarations = new LinkedHashMap<>();
     // Unnamed structs and unions: clang's spelling of the type -> name of the parsed type
     private final Map<String, String> inlineTypeNames = new HashMap<>();
+    // Types declared in system headers, built on first use (see addFallbackType)
+    private final Map<String, ParsedType> fallbackTypes = new LinkedHashMap<>();
+    private final Map<String, DataType> builtFallbacks = new HashMap<>();
+    private final Set<String> failedFallbacks = new HashSet<>();
+    private final Set<String> fallbacksInProgress = new HashSet<>();
+    // Fallback structs and unions that are only referenced so far, through their placeholder
+    private final Set<String> pendingFallbacks = new LinkedHashSet<>();
 
     // Parsed types that have been built, by name
     private final Map<String, DataType> built = new HashMap<>();
@@ -117,6 +124,8 @@ public class TypePool {
                 unresolvedTypes.addAll(givenUp);
             }
         }
+
+        buildPendingFallbacks();
 
         Set<String> unresolvedDependencies = Set.of();
         if (!unresolvedTypes.isEmpty()) {
@@ -345,9 +354,26 @@ public class TypePool {
      * Registers an unnamed struct or union, which clang spells by its location
      * ("struct (unnamed at foo.h:3:5)"), as a parsed type that this spelling resolves to.
      */
-    public void addInlineType(String spelling, ParsedType type) {
+    public void addInlineType(String spelling, ParsedType type, boolean fallback) {
         this.inlineTypeNames.put(baseName(spelling), type.getName());
-        addParsedType(type);
+        if (fallback)
+            addFallbackType(type);
+        else
+            addParsedType(type);
+    }
+
+    /**
+     * Records a type declared in a system header. It is used only when no parsed, built-in or
+     * archive type has its name, and is created only once something depends on it, so a big
+     * system header contributes just the types that the parsed headers actually use. It is never
+     * reported as unresolved itself.
+     */
+    public void addFallbackType(ParsedType type) {
+        if (type instanceof ParsedFunctionType)
+            return;
+        if (type instanceof ParsedTypedef typedef && type.getName().equals(baseName(typedef.getTypeName())))
+            return;
+        this.fallbackTypes.putIfAbsent(type.getName(), type);
     }
 
     public boolean hasInlineType(String spelling) {
@@ -368,6 +394,10 @@ public class TypePool {
         this.parsedFunctions.clear();
         this.forwardDeclarations.clear();
         this.inlineTypeNames.clear();
+        this.fallbackTypes.clear();
+        this.builtFallbacks.clear();
+        this.failedFallbacks.clear();
+        this.pendingFallbacks.clear();
         this.built.clear();
         this.placeholders.clear();
         this.incomplete.clear();
@@ -465,8 +495,16 @@ public class TypePool {
         String record = incomplete.get(base);
         if (record == null)
             return dt;
-        if (!abandoned.contains(record))
-            waitingFor.add(record);
+        if (parsedTypes.containsKey(record)) {
+            if (!abandoned.contains(record))
+                waitingFor.add(record);
+            return null;
+        }
+        // A system-header struct that was only referenced so far: build it now, which fills the
+        // placeholder in place. Anything else (a forward declaration) cannot be used by value.
+        ParsedType fallback = fallbackTypes.get(record);
+        if (fallback != null && !failedFallbacks.contains(record) && buildFallback(record, fallback) != null)
+            return dt;
         return null;
     }
 
@@ -497,15 +535,96 @@ public class TypePool {
         if (external != null)
             return external;
 
+        DataType fallback = resolveFallback(name);
+        if (fallback != null)
+            return fallback;
+
         // A struct or union nothing else provides can still be referenced: an empty placeholder
         if (referenceDepth > 0) {
             if (parsed != null && isRecord(parsed))
                 return placeholder(name, parsed.getCategoryPath(), parsed instanceof ParsedUnion);
+            // Also a system-header struct that failed to build: pointers to it stay typed
+            ParsedType fallbackRecord = fallbackTypes.get(name);
+            if (fallbackRecord != null && isRecord(fallbackRecord))
+                return placeholder(name, fallbackRecord.getCategoryPath(), fallbackRecord instanceof ParsedUnion);
             ForwardDeclaration forward = forwardDeclarations.get(name);
             if (forward != null)
                 return placeholder(name, forward.categoryPath(), forward.isUnion());
         }
         return null;
+    }
+
+    /**
+     * A type from a system header with this name, built now if needed. A struct or union that is
+     * only referenced gets its placeholder, and is built after resolution (buildPendingFallbacks).
+     */
+    private DataType resolveFallback(String name) {
+        DataType done = builtFallbacks.get(name);
+        if (done != null)
+            return done;
+        ParsedType fallback = fallbackTypes.get(name);
+        if (fallback == null || failedFallbacks.contains(name))
+            return null;
+        if (referenceDepth > 0 && isRecord(fallback)) {
+            pendingFallbacks.add(name);
+            return placeholder(name, fallback.getCategoryPath(), fallback instanceof ParsedUnion);
+        }
+        return buildFallback(name, fallback);
+    }
+
+    private DataType buildFallback(String name, ParsedType fallback) {
+        if (!fallbacksInProgress.add(name))
+            return null;
+        Set<String> outerWaits = new LinkedHashSet<>(waitingFor);
+        int outerDepth = referenceDepth;
+        referenceDepth = 0;
+        try {
+            Set<String> waits = waitsOf(fallback);
+            if (waits == null) {
+                failedFallbacks.add(name);
+                return null;
+            }
+            if (!waits.isEmpty()) {
+                // Needs a parsed type that is not built yet: whoever asked waits for it too
+                outerWaits.addAll(waits);
+                return null;
+            }
+            DataType dt = withContext(fallback, () -> fallback.createDataType(this));
+            if (dt == null) {
+                failedFallbacks.add(name);
+                return null;
+            }
+            DataType resolved = dtm.addDataType(dt, DataTypeConflictHandler.REPLACE_HANDLER);
+            builtFallbacks.put(name, resolved);
+            // A record replaced its placeholder in place
+            DataType placeholder = placeholders.get(name);
+            if (placeholder != null)
+                incomplete.remove(placeholder);
+            return resolved;
+        } catch (Exception e) {
+            LOGGER.warn("Failed to create type '{}': {}", name, e.getMessage());
+            failedFallbacks.add(name);
+            return null;
+        } finally {
+            referenceDepth = outerDepth;
+            waitingFor.clear();
+            waitingFor.addAll(outerWaits);
+            fallbacksInProgress.remove(name);
+        }
+    }
+
+    /**
+     * Builds the system-header structs and unions that types only point to, filling their
+     * placeholders. Building one can make more of them pending; those that cannot be built stay
+     * empty placeholders.
+     */
+    private void buildPendingFallbacks() {
+        while (!pendingFallbacks.isEmpty()) {
+            String name = pendingFallbacks.iterator().next();
+            pendingFallbacks.remove(name);
+            if (!builtFallbacks.containsKey(name) && !failedFallbacks.contains(name))
+                buildFallback(name, fallbackTypes.get(name));
+        }
     }
 
     /** A built-in type, or a type from the open archives (copied into dtm), with this name. */
